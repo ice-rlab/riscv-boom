@@ -135,10 +135,10 @@ class NBDTLB(instruction: Boolean, lgMaxSize: Int, cfg: TLBConfig)(implicit edge
   val r_sectored_hit_addr = Reg(UInt(log2Ceil(sectored_entries.size).W))
   val r_sectored_hit = Reg(Bool())
 
-  val priv = if (instruction) io.ptw.status.prv else io.ptw.status.dprv
-  val priv_s = priv(0)
-  val priv_uses_vm = priv <= PRV.S.U
-  val vm_enabled = widthMap(w => usingVM.B && io.ptw.ptbr.mode(io.ptw.ptbr.mode.getWidth-1) && priv_uses_vm && !io.req(w).bits.passthrough)
+  val priv = widthMap(w => io.req(w).bits.prv)
+  val priv_s = widthMap(w => priv(w)(0))
+  val priv_uses_vm = widthMap(w => priv(w) <= PRV.S.U)
+  val vm_enabled = widthMap(w => usingVM.B && io.ptw.ptbr.mode(io.ptw.ptbr.mode.getWidth-1) && priv_uses_vm(w) && !io.req(w).bits.passthrough)
 
   // share a single physical memory attribute checker (unshare if critical path)
   val vpn = widthMap(w => io.req(w).bits.vaddr(vaddrBits-1, pgIdxBits))
@@ -154,7 +154,7 @@ class NBDTLB(instruction: Boolean, lgMaxSize: Int, cfg: TLBConfig)(implicit edge
     pmp(w).io.addr := mpu_physaddr(w)
     pmp(w).io.size := io.req(w).bits.size
     pmp(w).io.pmp := (io.ptw.pmp: Seq[PMP])
-    pmp(w).io.prv := Mux(usingVM.B && (do_refill || io.req(w).bits.passthrough /* PTW */), PRV.S.U, priv) // TODO should add separate bit to track PTW
+    pmp(w).io.prv := Mux(usingVM.B && (do_refill || io.req(w).bits.passthrough /* PTW */), PRV.S.U, priv(w)) // TODO should add separate bit to track PTW
   }
   val legal_address = widthMap(w => edge.manager.findSafe(mpu_physaddr(w)).reduce(_||_))
   def fastCheck(member: TLManagerParameters => Boolean, w: Int) =
@@ -214,8 +214,8 @@ class NBDTLB(instruction: Boolean, lgMaxSize: Int, cfg: TLBConfig)(implicit edge
   val normal_entries = widthMap(w => VecInit(ordinary_entries.map(_.getData(vpn(w)))))
   val nPhysicalEntries = 1 + special_entry.size
   val ptw_ae_array = widthMap(w => Cat(false.B, entries(w).map(_.ae).asUInt))
-  val priv_rw_ok   = widthMap(w => Mux(!priv_s || io.ptw.status.sum, entries(w).map(_.u).asUInt, 0.U) | Mux(priv_s, ~entries(w).map(_.u).asUInt, 0.U))
-  val priv_x_ok    = widthMap(w => Mux(priv_s, ~entries(w).map(_.u).asUInt, entries(w).map(_.u).asUInt))
+  val priv_rw_ok   = widthMap(w => Mux(!priv_s(w) || io.ptw.status.sum, entries(w).map(_.u).asUInt, 0.U) | Mux(priv_s(w), ~entries(w).map(_.u).asUInt, 0.U))
+  val priv_x_ok    = widthMap(w => Mux(priv_s(w), ~entries(w).map(_.u).asUInt, entries(w).map(_.u).asUInt))
   val r_array      = widthMap(w => Cat(true.B, priv_rw_ok(w) & (entries(w).map(_.sr).asUInt | Mux(io.ptw.status.mxr, entries(w).map(_.sx).asUInt, 0.U))))
   val w_array      = widthMap(w => Cat(true.B, priv_rw_ok(w) & entries(w).map(_.sw).asUInt))
   val x_array      = widthMap(w => Cat(true.B, priv_x_ok(w)  & entries(w).map(_.sx).asUInt))

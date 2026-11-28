@@ -676,13 +676,14 @@ class LSU(implicit p: Parameters, edge: TLEdgeOut) extends BoomModule()(p)
                    Mux(will_fire_hella_incoming(w) || will_fire_external_hella_incoming(w), io.hellacache.s1_kill,
                                                       false.B))
   for (w <- 0 until memWidth) {
+    val isHellaRequest = will_fire_hella_incoming(w) || will_fire_external_hella_incoming(w)
     dtlb.io.req(w).valid            := exe_tlb_valid(w)
     dtlb.io.req(w).bits.vaddr       := exe_tlb_vaddr(w)
     dtlb.io.req(w).bits.size        := exe_size(w)
     dtlb.io.req(w).bits.cmd         := exe_cmd(w)
     dtlb.io.req(w).bits.passthrough := exe_passthr(w)
-    dtlb.io.req(w).bits.v           := io.ptw.status.v
-    dtlb.io.req(w).bits.prv         := io.ptw.status.prv
+    dtlb.io.req(w).bits.v           := Mux(isHellaRequest, hella_req.dv, io.ptw.status.dv)
+    dtlb.io.req(w).bits.prv         := Mux(isHellaRequest, hella_req.dprv, io.ptw.status.dprv)
   }
   dtlb.io.kill                      := exe_kill.reduce(_||_)
   dtlb.io.sfence                    := exe_sfence
@@ -738,6 +739,8 @@ class LSU(implicit p: Parameters, edge: TLEdgeOut) extends BoomModule()(p)
   }
 
   val exe_tlb_miss  = widthMap(w => dtlb.io.req(w).valid && (dtlb.io.resp(w).miss || !dtlb.io.req(w).ready))
+  val exe_tlb_exception = widthMap(w => dtlb.io.resp(w).ma.asUInt.orR ||
+    dtlb.io.resp(w).pf.asUInt.orR || dtlb.io.resp(w).ae.asUInt.orR)
   val exe_tlb_paddr = widthMap(w => Cat(dtlb.io.resp(w).paddr(paddrBits-1,corePgIdxBits),
                                         exe_tlb_vaddr(w)(corePgIdxBits-1,0)))
   val exe_tlb_uncacheable = widthMap(w => !(dtlb.io.resp(w).cacheable))
@@ -841,7 +844,8 @@ class LSU(implicit p: Parameters, edge: TLEdgeOut) extends BoomModule()(p)
     } .elsewhen (will_fire_hella_incoming(w) || will_fire_external_hella_incoming(w)) {
       assert(hella_state === h_s1)
 
-      dmem_req(w).valid               := !io.hellacache.s1_kill && (!exe_tlb_miss(w) || hella_req.phys)
+      dmem_req(w).valid               := !io.hellacache.s1_kill && !exe_tlb_exception(w) &&
+        (!exe_tlb_miss(w) || hella_req.phys)
       dmem_req(w).bits.addr           := exe_tlb_paddr(w)
       dmem_req(w).bits.data           := (new freechips.rocketchip.rocket.StoreGen(
         hella_req.size, 0.U,
@@ -1713,7 +1717,8 @@ class LSU(implicit p: Parameters, edge: TLEdgeOut) extends BoomModule()(p)
       } .otherwise {
         hella_state := h_ready
       }
-    } .elsewhen ((will_fire_hella_incoming(memWidth-1) || will_fire_external_hella_incoming(memWidth-1)) && dmem_req_fire(memWidth-1)) {
+    } .elsewhen ((will_fire_hella_incoming(memWidth-1) || will_fire_external_hella_incoming(memWidth-1)) &&
+      (exe_tlb_exception(memWidth-1) || dmem_req_fire(memWidth-1))) {
       hella_state := h_s2
     } .otherwise {
       hella_state := h_s2_nack
@@ -1723,7 +1728,9 @@ class LSU(implicit p: Parameters, edge: TLEdgeOut) extends BoomModule()(p)
     hella_state := h_ready
   } .elsewhen (hella_state === h_s2) {
     io.hellacache.s2_xcpt := hella_xcpt
-    when (io.hellacache.s2_kill || hella_xcpt.asUInt =/= 0.U) {
+    when (hella_xcpt.asUInt =/= 0.U) {
+      hella_state := h_ready
+    } .elsewhen (io.hellacache.s2_kill) {
       hella_state := h_dead
     } .otherwise {
       hella_state := h_wait
@@ -1760,7 +1767,8 @@ class LSU(implicit p: Parameters, edge: TLEdgeOut) extends BoomModule()(p)
     }
   } .elsewhen (hella_state === h_dead) {
     for (w <- 0 until memWidth) {
-      when (io.dmem.resp(w).valid && io.dmem.resp(w).bits.is_hella) {
+      when ((io.dmem.resp(w).valid && io.dmem.resp(w).bits.is_hella) ||
+        (io.dmem.nack(w).valid && io.dmem.nack(w).bits.is_hella)) {
         hella_state := h_ready
       }
     }
