@@ -176,7 +176,7 @@ class BoomTileModuleImp(outer: BoomTile) extends BaseTileModuleImp(outer){
   private val hasExternalPrefetchPortRoCC = outer.roccs.lastOption.exists(
     _.module.isInstanceOf[UsesExternalPrefetchPort])
   require(!externalPrefetchPortEnabled || hasExternalPrefetchPortRoCC,
-    "BOOM ExternalPrefetchPort requires TAPrefetcher to be the last RoCC")
+    "BOOM ExternalPrefetchPort requires an external prefetcher as the last RoCC")
 
   outer.reportWFI(None) // TODO: actually report this?
 

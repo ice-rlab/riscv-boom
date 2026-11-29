@@ -7,7 +7,7 @@ import org.chipsalliance.cde.config.Parameters
 
 import boom.v3.common._
 
-// For TAPrefetcher
+// Optional LSU trace interface for external consumers.
 class LSUTraceRecord(implicit p: Parameters) extends BoomBundle {
   val pc = UInt(xLen.W)
   val addr = UInt(xLen.W)

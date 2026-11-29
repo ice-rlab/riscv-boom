@@ -34,19 +34,20 @@ class BoomDCacheReqInternal(implicit p: Parameters) extends BoomDCacheReq()(p)
 
 
 /** PrefetchProf events of one MSHR. Native prefetch-only MSHRs keep their line in state s_prefetch until a demand
-  * claims it. TA requests remain ordinary loads (they need a response), so their profiler pulses are separate and
-  * the data-cache annotations also expose fill addresses and evictions for host-side lifetime tracking.
+  * claims it. External prefetcher requests remain ordinary loads (they need a response), so their profiler pulses are
+  * separate and the data-cache annotations also expose line addresses and retirements for lifetime tracking.
   */
 class PrefetchProfMSHREvents extends Bundle {
-  val alloc      = Bool() // allocated by a native cache prefetch
-  val timely     = Bool() // a demand claims a native prefetch whose data had arrived
-  val late       = Bool() // a demand claims a native prefetch while it is in flight
-  val drop       = Bool() // a native prefetch is discarded before demand
-  val tapAlloc  = Bool() // allocated by TAPrefetcherPrefetcher
-  val tapArrive = Bool() // TA line data completed its refill
-  val tapTimely = Bool() // a demand claims a completed TAPrefetcher-prefetched MSHR
-  val tapLate   = Bool() // a demand claims an in-flight TAPrefetcher-prefetched MSHR
-  val tapDrop   = Bool() // TAPrefetcher-prefetched miss is canceled before refill
+  val alloc                  = Bool() // allocated by a native cache prefetch
+  val timely                 = Bool() // a demand claims a native prefetch whose data had arrived
+  val late                   = Bool() // a demand claims a native prefetch while it is in flight
+  val drop                   = Bool() // a native prefetch is discarded before demand
+  val externalPrefetchAlloc  = Bool() // allocated by an external prefetcher
+  val externalPrefetchArrive = Bool() // external prefetch data completed its refill
+  val externalPrefetchTimely = Bool() // a demand claims a completed external prefetch MSHR
+  val externalPrefetchLate   = Bool() // a demand claims an in-flight external prefetch MSHR
+  val externalPrefetchDrop   = Bool() // an external prefetch miss is canceled before refill
+  val externalPrefetchCancel = Bool() // an external prefetch MSHR is canceled before line installation
 }
 
 class BoomMSHR(implicit edge: TLEdgeOut, p: Parameters) extends BoomModule()(p)
@@ -115,6 +116,7 @@ class BoomMSHR(implicit edge: TLEdgeOut, p: Parameters) extends BoomModule()(p)
     // PrefetchProf
     val pp = Output(new PrefetchProfMSHREvents)
     val pp_addr = Output(UInt(coreMaxAddrBits.W))
+    val pp_external_prefetch_cancel_addr = Output(UInt(coreMaxAddrBits.W))
   })
 
   // TODO: Optimize this. We don't want to mess with cache during speculation
@@ -208,7 +210,8 @@ class BoomMSHR(implicit edge: TLEdgeOut, p: Parameters) extends BoomModule()(p)
   io.commit_val          := false.B
   io.commit_addr         := req.addr
   io.commit_coh          := coh_on_grant
-  io.pp_addr             := Mux(io.req_pri_val && io.req_pri_rdy, io.req.addr, req.addr)
+  io.pp_addr                             := Mux(io.req_pri_val && io.req_pri_rdy, io.req.addr, req.addr)
+  io.pp_external_prefetch_cancel_addr   := req.addr
   io.meta_read.valid     := false.B
   io.meta_read.bits      := DontCare
   io.mem_finish.valid    := false.B
@@ -462,29 +465,43 @@ class BoomMSHR(implicit edge: TLEdgeOut, p: Parameters) extends BoomModule()(p)
   io.pp.late   := pp_claim && !pp_arrived
   io.pp.drop   := pp_drop
 
-  // TA's ordinary read command still returns its pointer data. These state bits annotate its MSHR lifetime only;
+  // External prefetcher reads remain ordinary loads and return data normally. These bits annotate the MSHR lifetime;
   // cache installation and response behavior remain the normal M_XRD behavior.
-  val pp_tap_pending = RegInit(false.B)
-  val pp_tap_arrived = RegInit(false.B)
-  val pp_is_ta = io.req.pp_external_prefetch
-  val pp_tap_alloc = pp_pri_fire && pp_is_ta && !io.req.tag_match
-  val pp_tap_claim = pp_tap_pending && pp_sec_fire && !pp_is_ta && !isPrefetch(io.req.uop.mem_cmd)
-  val pp_tap_drop = pp_tap_pending && state === s_invalid && !pp_tap_arrived
-  val pp_tap_refill = io.mem_grant.fire && refill_done && pp_tap_pending
-  when (pp_tap_claim || (pp_tap_pending && state === s_invalid)) {
-    pp_tap_pending := false.B
-    pp_tap_arrived := false.B
+  val pp_external_prefetch_pending = RegInit(false.B)
+  val pp_external_prefetch_arrived = RegInit(false.B)
+  // A demand clears pending when it claims an MSHR, but the final refill still needs counting.
+  val pp_external_prefetch_inflight = RegInit(false.B)
+  val pp_external_prefetch_tracking = RegInit(false.B)
+  val pp_is_external_prefetch = io.req.pp_external_prefetch
+  val pp_external_prefetch_alloc = pp_pri_fire && pp_is_external_prefetch && !io.req.tag_match
+  val pp_external_prefetch_claim = pp_external_prefetch_pending && pp_sec_fire && !pp_is_external_prefetch && !isPrefetch(io.req.uop.mem_cmd)
+  val pp_external_prefetch_drop = pp_external_prefetch_pending && state === s_invalid && !pp_external_prefetch_arrived
+  val pp_external_prefetch_install = state === s_meta_write_req && io.meta_write.fire && pp_external_prefetch_tracking
+  val pp_external_prefetch_cancel = pp_external_prefetch_tracking && state === s_invalid
+  val pp_external_prefetch_refill = io.mem_grant.fire && refill_done && pp_external_prefetch_inflight
+  when (pp_external_prefetch_claim || (pp_external_prefetch_pending && state === s_invalid)) {
+    pp_external_prefetch_pending := false.B
+    pp_external_prefetch_arrived := false.B
   }
-  when (pp_tap_alloc) {
-    pp_tap_pending := true.B
-    pp_tap_arrived := false.B
+  when (pp_external_prefetch_alloc) {
+    pp_external_prefetch_pending := true.B
+    pp_external_prefetch_arrived := false.B
   }
-  when (pp_tap_refill && !pp_tap_claim) { pp_tap_arrived := true.B }
-  io.pp.tapAlloc  := pp_tap_alloc
-  io.pp.tapArrive := pp_tap_refill
-  io.pp.tapTimely := pp_tap_claim && pp_tap_arrived
-  io.pp.tapLate   := pp_tap_claim && !pp_tap_arrived
-  io.pp.tapDrop   := pp_tap_drop
+  when (pp_external_prefetch_refill && pp_external_prefetch_pending && !pp_external_prefetch_claim) {
+    pp_external_prefetch_arrived := true.B
+  }
+  when (pp_external_prefetch_refill || (pp_external_prefetch_inflight && state === s_invalid)) {
+    pp_external_prefetch_inflight := false.B
+  }
+  when (pp_external_prefetch_alloc) { pp_external_prefetch_inflight := true.B }
+  when (pp_external_prefetch_install || pp_external_prefetch_cancel) { pp_external_prefetch_tracking := false.B }
+  when (pp_external_prefetch_alloc) { pp_external_prefetch_tracking := true.B }
+  io.pp.externalPrefetchAlloc  := pp_external_prefetch_alloc
+  io.pp.externalPrefetchArrive := pp_external_prefetch_refill
+  io.pp.externalPrefetchTimely := pp_external_prefetch_claim && pp_external_prefetch_arrived
+  io.pp.externalPrefetchLate   := pp_external_prefetch_claim && !pp_external_prefetch_arrived
+  io.pp.externalPrefetchDrop   := pp_external_prefetch_drop
+  io.pp.externalPrefetchCancel := pp_external_prefetch_cancel
 }
 
 class BoomIOMSHR(id: Int)(implicit edge: TLEdgeOut, p: Parameters) extends BoomModule()(p)
@@ -612,6 +629,7 @@ class BoomMSHRFile(implicit edge: TLEdgeOut, p: Parameters) extends BoomModule()
     // PrefetchProf: per-MSHR prefetch events
     val pp = Output(Vec(cfg.nMSHRs, new PrefetchProfMSHREvents))
     val pp_addr = Output(Vec(cfg.nMSHRs, UInt(coreMaxAddrBits.W)))
+    val pp_external_prefetch_cancel_addr = Output(Vec(cfg.nMSHRs, UInt(coreMaxAddrBits.W)))
 
     val brupdate       = Input(new BrUpdateInfo)
     val exception    = Input(Bool())
@@ -773,8 +791,9 @@ class BoomMSHRFile(implicit edge: TLEdgeOut, p: Parameters) extends BoomModule()
     mshr.io.lb_resp            := lb_read_data
     lb_write_arb.io.in(i)      <> mshr.io.lb_write
 
-    io.pp(i)        := mshr.io.pp
-    io.pp_addr(i)   := mshr.io.pp_addr
+    io.pp(i)                              := mshr.io.pp
+    io.pp_addr(i)                         := mshr.io.pp_addr
+    io.pp_external_prefetch_cancel_addr(i) := mshr.io.pp_external_prefetch_cancel_addr
     commit_vals(i)  := mshr.io.commit_val
     commit_addrs(i) := mshr.io.commit_addr
     commit_cohs(i)  := mshr.io.commit_coh

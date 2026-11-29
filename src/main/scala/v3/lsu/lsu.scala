@@ -160,7 +160,7 @@ class LSUCoreIO(implicit p: Parameters) extends BoomBundle()(p)
   })
 
   val mar = new MARLSUIO()          // For MAR
-  val lsuTrace = new LSUTraceIO()   // For TAPrefetcher
+  val lsuTrace = new LSUTraceIO()   // Optional LSU trace export
 }
 
 class LSUIO(implicit p: Parameters, edge: TLEdgeOut) extends BoomBundle()(p)
@@ -255,10 +255,10 @@ class LSU(implicit p: Parameters, edge: TLEdgeOut) extends BoomModule()(p)
   private val ppHellaRoCCCount = p(freechips.rocketchip.tile.BuildRoCC).size
   private val ppHellaPortCount = ppHellaRoCCCount + 1
   private val ppHellaPortIdBits = log2Up(ppHellaPortCount)
-  private val ppHellaTAPortId = ppHellaRoCCCount
+  private val ppHellaExternalPrefetchPortId = ppHellaRoCCCount
   private val ppIsExternalPrefetch = if (ppExternalPortEnabled) {
-    require(ppHellaRoCCCount > 0, "BOOM ExternalPrefetchPort requires the TAPrefetcher RoCC")
-    hella_req.tag(ppHellaPortIdBits - 1, 0) === ppHellaTAPortId.U(ppHellaPortIdBits.W)
+    require(ppHellaRoCCCount > 0, "BOOM ExternalPrefetchPort requires an external prefetcher RoCC")
+    hella_req.tag(ppHellaPortIdBits - 1, 0) === ppHellaExternalPrefetchPortId.U(ppHellaPortIdBits.W)
   } else false.B
   val hella_data            = Reg(new rocket.HellaCacheWriteData)
   val hella_paddr           = Reg(UInt(paddrBits.W))
